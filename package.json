@@ -1,0 +1,100 @@
+{
+  "name": "beads-review",
+  "displayName": "Beads Review",
+  "description": "Review diffs between beads issue branches and their parent branches",
+  "version": "0.1.0",
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "activationEvents": [],
+  "main": "./dist/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "beads-review",
+          "title": "Beads Review",
+          "icon": "$(git-compare)"
+        }
+      ]
+    },
+    "views": {
+      "beads-review": [
+        {
+          "id": "beadsReview",
+          "name": "Issues"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "beadsReview.refresh",
+        "title": "Beads Review: Refresh",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "beadsReview.openDiff",
+        "title": "Beads Review: Open Diff"
+      },
+      {
+        "command": "beadsReview.showIssue",
+        "title": "Beads Review: Show Issue Details"
+      },
+      {
+        "command": "beadsReview.setRepoPath",
+        "title": "Beads Review: Set Repository Path"
+      },
+      {
+        "command": "beadsReview.revealFromFolder",
+        "title": "Beads Review: Show Issue"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "beadsReview.refresh",
+          "when": "view == beadsReview",
+          "group": "navigation"
+        }
+      ],
+      "explorer/context": [
+        {
+          "command": "beadsReview.revealFromFolder",
+          "when": "explorerResourceIsFolder",
+          "group": "navigation@99"
+        }
+      ]
+    },
+    "viewsWelcome": [
+      {
+        "view": "beadsReview",
+        "contents": "No repository path configured.\n[Set Repository Path](command:beadsReview.setRepoPath)",
+        "when": "!beadsReview.hasRepoPath"
+      }
+    ],
+    "configuration": {
+      "title": "Beads Review",
+      "properties": {
+        "beadsReview.repoPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the git repository with .beads/ directory"
+        }
+      }
+    }
+  },
+  "scripts": {
+    "build": "esbuild ./src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node",
+    "watch": "esbuild ./src/extension.ts --bundle --outfile=dist/extension.js --external:vscode --format=cjs --platform=node --watch",
+    "lint": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/vscode": "^1.85.0",
+    "@types/node": "^20.0.0",
+    "typescript": "^5.3.0",
+    "esbuild": "^0.19.0"
+  }
+}

@@ -1,0 +1,50 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - run: npm ci
+
+      - run: npm run lint
+
+      - run: npm run build
+
+      - name: Package extension
+        run: npx @vscode/vsce package --no-dependencies
+
+      - name: Get version from tag
+        id: version
+        run: echo "version=${GITHUB_REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: '*.vsix'
+          generate_release_notes: true
+          body: |
+            ## Install
+
+            Download `beads-review-${{ steps.version.outputs.version }}.vsix` and run:
+
+            ```bash
+            # Cursor
+            cursor --install-extension beads-review-${{ steps.version.outputs.version }}.vsix
+
+            # VS Code
+            code --install-extension beads-review-${{ steps.version.outputs.version }}.vsix
+            ```
