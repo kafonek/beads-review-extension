@@ -50,6 +50,11 @@
       {
         "command": "beadsReview.revealFromFolder",
         "title": "Beads Review: Show Issue"
+      },
+      {
+        "command": "beadsReview.openInTerminal",
+        "title": "Open in Integrated Terminal",
+        "icon": "$(terminal)"
       }
     ],
     "menus": {
@@ -58,6 +63,12 @@
           "command": "beadsReview.refresh",
           "when": "view == beadsReview",
           "group": "navigation"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "beadsReview.openInTerminal",
+          "when": "view == beadsReview && viewItem == issueNode"
         }
       ],
       "explorer/context": [

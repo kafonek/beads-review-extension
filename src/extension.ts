@@ -82,6 +82,21 @@ export function activate(context: vscode.ExtensionContext) {
     })
   );
 
+  // Open integrated terminal at issue worktree path
+  context.subscriptions.push(
+    vscode.commands.registerCommand('beadsReview.openInTerminal', (node) => {
+      if (!node || !node.worktreePath) {
+        vscode.window.showErrorMessage('Beads Review: No worktree path available for this issue.');
+        return;
+      }
+      const terminal = vscode.window.createTerminal({
+        name: node.issue.id,
+        cwd: node.worktreePath,
+      });
+      terminal.show();
+    })
+  );
+
   // Reveal issue from explorer context menu (right-click on worktree folder)
   context.subscriptions.push(
     vscode.commands.registerCommand('beadsReview.revealFromFolder', async (uri: vscode.Uri) => {

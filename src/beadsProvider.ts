@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
-import { listIssues, buildBranchMap, getParentBranch, showIssue, getWorkflowLabel, BeadsIssue, BeadsIssueDetail, WorkflowLabel } from './beadsUtils';
-import { getBranches, getChangedFiles, getFileContent, findClosestParent, ChangedFile } from './gitUtils';
+import { listIssues, buildBranchMap, showIssue, getWorkflowLabel, BeadsIssue, BeadsIssueDetail, WorkflowLabel } from './beadsUtils';
+import { getWorktrees, getChangedFiles, getFileContent, getGraphiteParentMap, ChangedFile } from './gitUtils';
 
 type TreeElement = IssueNode | DirectoryNode | FileNode;
 
@@ -9,6 +9,9 @@ interface IssueNode {
   issue: BeadsIssue;
   branch: string;
   parentBranch: string;
+  worktreePath?: string;
+  depth: number;       // 0 = root, 1 = child, 2 = grandchild, etc.
+  isLastChild: boolean; // for tree-drawing characters
 }
 
 interface DirectoryNode {
@@ -65,7 +68,10 @@ export class BeadsReviewProvider implements vscode.TreeDataProvider<TreeElement>
   readonly onDidLoadIssues = this._onDidLoadIssues.event;
 
   private branchMap: Map<string, string> = new Map();
+  private branchToId: Map<string, string> = new Map();
   private issueNodes: Map<string, IssueNode> = new Map();
+  private childIssues: Map<string, IssueNode[]> = new Map(); // parentId -> children
+  private flatIssueList: IssueNode[] = []; // all issues in hierarchical DFS order
 
   constructor(
     private context: vscode.ExtensionContext,
@@ -74,7 +80,10 @@ export class BeadsReviewProvider implements vscode.TreeDataProvider<TreeElement>
 
   refresh(): void {
     this.branchMap.clear();
+    this.branchToId.clear();
     this.issueNodes.clear();
+    this.childIssues.clear();
+    this.flatIssueList = [];
     this._onDidChangeTreeData.fire();
   }
 
@@ -84,11 +93,28 @@ export class BeadsReviewProvider implements vscode.TreeDataProvider<TreeElement>
   }
 
   /**
-   * Wait for issue nodes to be available, returning the matching node.
-   * If already loaded, returns immediately. Otherwise waits for the next load.
+   * Find an issue node by worktree dir name (e.g. "tdm-resource-store").
+   * Matches by checking if the dir name starts with the issue's short ID
+   * (the part after the beads prefix, e.g. "tdm" from "ctr-tdm").
    */
-  waitForIssue(issueId: string, timeoutMs: number = 10000): Promise<IssueNode | undefined> {
-    const existing = this.issueNodes.get(issueId);
+  private findByWorktreeDir(dirName: string): IssueNode | undefined {
+    for (const node of this.issueNodes.values()) {
+      const dashIdx = node.issue.id.indexOf('-');
+      const shortId = dashIdx !== -1 ? node.issue.id.substring(dashIdx + 1) : node.issue.id;
+      if (dirName === shortId || dirName.startsWith(shortId + '-')) {
+        return node;
+      }
+    }
+    return undefined;
+  }
+
+  /**
+   * Wait for issue nodes to be available, returning the matching node.
+   * Accepts a worktree dir name (e.g. "tdm-resource-store") and matches
+   * it against issue short IDs.
+   */
+  waitForIssue(worktreeDir: string, timeoutMs: number = 10000): Promise<IssueNode | undefined> {
+    const existing = this.findByWorktreeDir(worktreeDir);
     if (existing) { return Promise.resolve(existing); }
 
     return new Promise(resolve => {
@@ -98,7 +124,7 @@ export class BeadsReviewProvider implements vscode.TreeDataProvider<TreeElement>
       }, timeoutMs);
 
       const disposable = this.onDidLoadIssues(() => {
-        const node = this.issueNodes.get(issueId);
+        const node = this.findByWorktreeDir(worktreeDir);
         if (node) {
           clearTimeout(timer);
           disposable.dispose();
@@ -126,14 +152,20 @@ export class BeadsReviewProvider implements vscode.TreeDataProvider<TreeElement>
 
   private getIssueTreeItem(node: IssueNode): vscode.TreeItem {
     const label = `${node.issue.id} — ${node.issue.title}`;
-    const item = new vscode.TreeItem(label, vscode.TreeItemCollapsibleState.Collapsed);
+    const item = new vscode.TreeItem(
+      label,
+      vscode.TreeItemCollapsibleState.Collapsed
+    );
 
     const wfLabel = getWorkflowLabel(node.issue);
     const displayStatus = wfLabel
       ? WORKFLOW_DISPLAY[wfLabel]
       : STATUS_DISPLAY[node.issue.status] || { icon: 'circle-outline', text: node.issue.status };
 
-    item.description = displayStatus.text;
+    const displayLabels = node.issue.labels || [];
+    item.description = displayLabels.length > 0
+      ? `${displayStatus.text} · ${displayLabels.join(', ')}`
+      : displayStatus.text;
     item.iconPath = displayStatus.color
       ? new vscode.ThemeIcon(displayStatus.icon, new vscode.ThemeColor(displayStatus.color))
       : new vscode.ThemeIcon(displayStatus.icon);
@@ -153,6 +185,7 @@ export class BeadsReviewProvider implements vscode.TreeDataProvider<TreeElement>
       `\n\n*Click to view ticket details*`
     );
 
+    item.contextValue = 'issueNode';
     item.command = {
       command: 'beadsReview.showIssue',
       title: 'Show Issue Details',
@@ -202,10 +235,7 @@ export class BeadsReviewProvider implements vscode.TreeDataProvider<TreeElement>
   }
 
   getParent(element: TreeElement): TreeElement | undefined {
-    // Issue nodes are top-level
-    if (element.type === 'issue') { return undefined; }
-    // File and directory nodes don't need parent resolution for reveal
-    // since we only reveal issue nodes
+    // All issues are at the root level (flat list), so issues have no parent
     return undefined;
   }
 
@@ -217,10 +247,15 @@ export class BeadsReviewProvider implements vscode.TreeDataProvider<TreeElement>
     }
 
     if (!element) {
-      return this.getIssueNodes(repoPath);
+      // First call — load all issues and return flat list
+      if (this.flatIssueList.length === 0 && this.issueNodes.size === 0) {
+        await this.loadIssueTree(repoPath);
+      }
+      return this.flatIssueList;
     }
 
     if (element.type === 'issue') {
+      // Only return file nodes — child issues are already in the flat list
       return this.getFileNodes(repoPath, element);
     }
 
@@ -231,59 +266,112 @@ export class BeadsReviewProvider implements vscode.TreeDataProvider<TreeElement>
     return [];
   }
 
-  private async getIssueNodes(repoPath: string): Promise<IssueNode[]> {
+  private async loadIssueTree(repoPath: string): Promise<void> {
     try {
-      this.log.appendLine(`[getIssueNodes] Fetching issues from ${repoPath}`);
-      const [issues, branches] = await Promise.all([
+      this.log.appendLine(`[loadIssueTree] Fetching issues from ${repoPath}`);
+      const [issues, worktrees, graphiteParentMap] = await Promise.all([
         listIssues(repoPath),
-        getBranches(repoPath),
+        getWorktrees(repoPath),
+        getGraphiteParentMap(repoPath),
       ]);
 
-      this.log.appendLine(`[getIssueNodes] Got ${issues.length} issues, ${branches.length} branches`);
-      this.branchMap = buildBranchMap(branches);
-      this.log.appendLine(`[getIssueNodes] Branch map has ${this.branchMap.size} beads branches`);
+      this.log.appendLine(`[loadIssueTree] Got ${issues.length} issues, ${worktrees.length} worktrees, graphite knows ${graphiteParentMap.size} branches`);
+      for (const [b, p] of graphiteParentMap) {
+        this.log.appendLine(`  graphite: ${b} -> ${p}`);
+      }
+      this.branchMap = buildBranchMap(worktrees, issues.map(i => i.id));
+
+      // Build reverse map: branch name -> issue ID
+      this.branchToId.clear();
       for (const [id, branch] of this.branchMap) {
+        this.branchToId.set(branch, id);
         this.log.appendLine(`  ${id} -> ${branch}`);
       }
 
-      // Collect all beads branches (excluding the target) for merge-base comparison
-      const allBeadsBranches = [...this.branchMap.values()];
+      // Build branch-to-worktree-path lookup
+      const branchToPath = new Map<string, string>();
+      for (const wt of worktrees) {
+        if (wt.branch) {
+          branchToPath.set(wt.branch, wt.path);
+        }
+      }
 
-      const nodes: IssueNode[] = [];
+      // Create all issue nodes with parent resolution: label > beads deps > main
+      // Use depth=0 and isLastChild=false as placeholders; set properly during DFS
+      const allNodes: IssueNode[] = [];
       for (const issue of issues) {
         const branch = this.branchMap.get(issue.id);
         if (!branch) {
-          this.log.appendLine(`[getIssueNodes] Skipping ${issue.id} (no matching branch)`);
+          this.log.appendLine(`[loadIssueTree] Skipping ${issue.id} (no matching branch)`);
           continue;
         }
 
-        // First try beads dependency info
-        let parentBranch = getParentBranch(issue, this.branchMap);
+        const parentBranch = graphiteParentMap.get(branch) || 'main';
+        this.log.appendLine(`[loadIssueTree] ${issue.id} -> parent=${parentBranch}`);
 
-        // If beads didn't resolve a parent (fell back to main), use git merge-base
-        // to find the closest beads branch this was forked from
-        if (parentBranch === 'main') {
-          const otherBranches = allBeadsBranches.filter(b => b !== branch);
-          parentBranch = await findClosestParent(repoPath, branch, otherBranches);
-          this.log.appendLine(`[getIssueNodes] ${issue.id} -> git merge-base resolved parent=${parentBranch}`);
-        } else {
-          this.log.appendLine(`[getIssueNodes] ${issue.id} -> beads dep resolved parent=${parentBranch}`);
-        }
-
-        const node: IssueNode = { type: 'issue', issue, branch, parentBranch };
-        nodes.push(node);
+        const worktreePath = branchToPath.get(branch);
+        const node: IssueNode = { type: 'issue', issue, branch, parentBranch, worktreePath, depth: 0, isLastChild: false };
+        allNodes.push(node);
         this.issueNodes.set(issue.id, node);
       }
 
-      this.log.appendLine(`[getIssueNodes] Returning ${nodes.length} issue nodes`);
+      // Sort oldest first by created_at
+      const byCreatedAt = (a: IssueNode, b: IssueNode) => {
+        const aTime = a.issue.created_at || '';
+        const bTime = b.issue.created_at || '';
+        return aTime.localeCompare(bTime);
+      };
+
+      // Organize into parent-child hierarchy (used only for ordering)
+      this.childIssues.clear();
+      const rootIssues: IssueNode[] = [];
+
+      for (const node of allNodes) {
+        const parentId = this.branchToId.get(node.parentBranch);
+        if (parentId && this.issueNodes.has(parentId)) {
+          if (!this.childIssues.has(parentId)) {
+            this.childIssues.set(parentId, []);
+          }
+          this.childIssues.get(parentId)!.push(node);
+        } else {
+          rootIssues.push(node);
+        }
+      }
+
+      // Sort root issues and each child group oldest-first
+      rootIssues.sort(byCreatedAt);
+      for (const children of this.childIssues.values()) {
+        children.sort(byCreatedAt);
+      }
+
+      // DFS flatten: produce a flat list with depth info for visual hierarchy
+      this.flatIssueList = [];
+      const flatten = (nodes: IssueNode[], depth: number) => {
+        for (let i = 0; i < nodes.length; i++) {
+          const node = nodes[i];
+          node.depth = depth;
+          node.isLastChild = i === nodes.length - 1;
+          this.flatIssueList.push(node);
+          const children = this.childIssues.get(node.issue.id) || [];
+          if (children.length > 0) {
+            flatten(children, depth + 1);
+          }
+        }
+      };
+      flatten(rootIssues, 0);
+
+      this.log.appendLine(`[loadIssueTree] ${rootIssues.length} root issues, ${this.flatIssueList.length} total in flat list`);
+      this.log.appendLine(`[loadIssueTree] branchMap has ${this.branchMap.size} entries, issueNodes has ${this.issueNodes.size} entries`);
+      for (const [id, branch] of this.branchMap) {
+        this.log.appendLine(`[loadIssueTree]   branchMap: ${id} -> ${branch}`);
+      }
+      vscode.window.showInformationMessage(`Beads Review: loaded ${this.flatIssueList.length} issues (${issues.length} from bd, ${worktrees.length} worktrees, ${this.branchMap.size} mapped)`);
       this._onDidLoadIssues.fire();
-      return nodes;
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : String(err);
-      this.log.appendLine(`[getIssueNodes] ERROR: ${message}`);
+      this.log.appendLine(`[loadIssueTree] ERROR: ${message}`);
       vscode.window.showErrorMessage(`Beads Review: Failed to list issues: ${message}`);
       this._onDidLoadIssues.fire();
-      return [];
     }
   }
 
@@ -438,7 +526,7 @@ function renderIssueHtml(issue: BeadsIssueDetail, branch: string, parentBranch: 
     ? `<div class="description">${escapeHtml(issue.description).replace(/\n/g, '<br>')}</div>`
     : '<div class="description muted">No description</div>';
 
-  const priorityLabel = ['', 'Critical', 'High', 'Medium', 'Low'][issue.priority] || `P${issue.priority}`;
+  const priorityLabel = String(issue.priority);
 
   const KNOWN_WORKFLOW = ['needs-work', 'in-review', 'needs-human-review', 'changes-requested', 'stacked'];
   let labelsHtml = '';
@@ -466,6 +554,17 @@ function renderIssueHtml(issue: BeadsIssueDetail, branch: string, parentBranch: 
       .map(d => `<li><span class="badge ${d.status}">${d.status}</span> <strong>${escapeHtml(d.id)}</strong> — ${escapeHtml(d.title)}</li>`)
       .join('\n');
     dependentsHtml = `<h3>Dependents (blocked by this)</h3><ul>${items}</ul>`;
+  }
+
+  let commentsHtml = '';
+  if (issue.comments && issue.comments.length > 0) {
+    const items = issue.comments
+      .map(c => {
+        const date = new Date(c.created_at).toLocaleString();
+        return `<div class="comment"><div class="comment-header"><strong>${escapeHtml(c.author)}</strong> <span class="muted">${escapeHtml(date)}</span></div><div class="comment-body">${escapeHtml(c.text).replace(/\n/g, '<br>')}</div></div>`;
+      })
+      .join('\n');
+    commentsHtml = `<h3>Comments (${issue.comments.length})</h3>${items}`;
   }
 
   const createdAt = issue.created_at ? new Date(issue.created_at).toLocaleString() : 'unknown';
@@ -536,6 +635,9 @@ function renderIssueHtml(issue: BeadsIssueDetail, branch: string, parentBranch: 
   }
   ul { padding-left: 20px; }
   li { margin-bottom: 4px; }
+  .comment { margin-bottom: 12px; padding: 8px 12px; background: var(--vscode-textBlockQuote-background, rgba(127,127,127,0.1)); border-radius: 4px; }
+  .comment-header { margin-bottom: 4px; font-size: 0.85em; }
+  .comment-body { white-space: pre-wrap; font-size: 0.95em; }
 </style>
 </head>
 <body>
@@ -583,6 +685,7 @@ function renderIssueHtml(issue: BeadsIssueDetail, branch: string, parentBranch: 
 
   ${depsHtml}
   ${dependentsHtml}
+  ${commentsHtml}
 </body>
 </html>`;
 }

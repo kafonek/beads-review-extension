@@ -131,6 +131,18 @@ export async function findClosestParent(
   return bestBranch;
 }
 
+export async function getGraphiteParentMap(repoPath: string): Promise<Map<string, string>> {
+  const output = await exec('gt state --no-interactive', repoPath);
+  const state = JSON.parse(output);
+  const map = new Map<string, string>();
+  for (const [branch, info] of Object.entries(state) as [string, { trunk?: boolean; parents?: { ref: string }[] }][]) {
+    if (!info.trunk && info.parents && info.parents.length > 0) {
+      map.set(branch, info.parents[0].ref);
+    }
+  }
+  return map;
+}
+
 export async function getFileContent(
   repoPath: string,
   ref: string,
